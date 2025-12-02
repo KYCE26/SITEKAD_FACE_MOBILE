@@ -6,6 +6,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.location.Location
 import android.net.Uri
 import android.os.Bundle
@@ -73,6 +74,7 @@ import com.android.volley.Request
 import com.android.volley.toolbox.StringRequest
 import com.android.volley.toolbox.Volley
 import com.example.newtes.ml.FaceNetModel
+// Pastikan import ini sesuai dengan package project kamu
 import com.example.newtes.ui.theme.NewTesTheme
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -96,7 +98,7 @@ import java.util.*
 import java.util.concurrent.Executors
 
 // ==========================================
-// 1. DATA MODELS & NAVIGATION
+// 1. DATA MODELS (UI Helper)
 // ==========================================
 
 data class UserProfile(
@@ -113,6 +115,10 @@ data class AttendanceRecord(
 )
 
 data class LemburResponse(val message: String, val file_disimpan: String)
+
+// ==========================================
+// 2. NAVIGATION & ACTIVITY
+// ==========================================
 
 sealed class Screen(val route: String) {
     object Home : Screen("home_main")
@@ -137,7 +143,7 @@ class HomeActivity : ComponentActivity() {
             val initialTheme = ThemeManager.getTheme(LocalContext.current)
             val isDarkTheme = remember { mutableStateOf(initialTheme) }
 
-            // Theme diterapkan DI SINI (Root Level)
+            // Theme diterapkan di sini (Root)
             NewTesTheme(darkTheme = isDarkTheme.value) {
                 MainAppScreen(isDarkThemeState = isDarkTheme)
             }
@@ -193,7 +199,6 @@ fun MainAppScreen(
         }
     }
 
-    // --- PERBAIKAN: HAPUS NewTesTheme DI SINI (SUDAH ADA DI ONCREATE) ---
     Scaffold(
         bottomBar = {
             val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -250,6 +255,7 @@ fun MainAppScreen(
                     onLogoutClick = { viewModel.doLogout(context) }
                 )
             }
+            // --- FACE ROUTES ---
             composable(Screen.FaceAbsen.route) {
                 FaceAbsenScreen(navController, viewModel, isRegistration = false)
             }
@@ -259,6 +265,8 @@ fun MainAppScreen(
             composable(Screen.FaceConfirmation.route) {
                 FaceConfirmationScreen(navController, viewModel)
             }
+            // -------------------
+
             composable(
                 route = Screen.ConfirmAttendance.route,
                 arguments = listOf(
@@ -310,63 +318,336 @@ fun MainAppScreen(
 }
 
 // ==========================================
-// 3. UI SCREENS & COMPONENTS
+// 3. FACE RECOGNITION SCREENS (LOGIC + UI)
 // ==========================================
 
+@androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
+@SuppressLint("HardwareIds", "MissingPermission")
 @Composable
-fun MainScreenBackground(content: @Composable () -> Unit) {
-    val backgroundBrush = Brush.verticalGradient(
-        colors = listOf(
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
-            MaterialTheme.colorScheme.background,
-            MaterialTheme.colorScheme.background
-        )
-    )
-    Box(modifier = Modifier.fillMaxSize().background(backgroundBrush)) {
-        content()
-    }
-}
+fun FaceAbsenScreen(navController: NavHostController, viewModel: MainViewModel, isRegistration: Boolean) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
 
-@Composable
-fun HomeScreenContent(
-    userProfile: UserProfile?,
-    navController: NavHostController,
-    attendanceStatus: String,
-    isClockedIn: Boolean,
-    isClockedOut: Boolean,
-    history: MutableList<AttendanceRecord>,
-    onLogoutClick: () -> Unit
-) {
-    MainScreenBackground {
-        LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp)) {
-            item { UserHeader(userProfile = userProfile, onLogoutClick = onLogoutClick); Spacer(modifier = Modifier.height(24.dp)) }
-            item { ClockSection(navController, attendanceStatus, isClockedIn, isClockedOut, isLembur = false); Spacer(modifier = Modifier.height(24.dp)) }
-            item { CutiCard(onClick = { navController.navigate(Screen.PengajuanCuti.route) }); Spacer(modifier = Modifier.height(24.dp)) }
-            item {
-                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(imageVector = Icons.Filled.History, contentDescription = "History Icon", tint = MaterialTheme.colorScheme.primary)
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text("Riwayat Kehadiran", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+    var registerStep by remember { mutableStateOf(0) }
+    var instructionText by remember { mutableStateOf(if(isRegistration) "Tatap Kamera & Kedip..." else "Kedip untuk Absen") }
+
+    var isEyeClosed by remember { mutableStateOf(false) }
+    var isProcessing by remember { mutableStateOf(false) }
+
+    // Load Model
+    val faceNetModel = remember {
+        try { FaceNetModel(context) }
+        catch (e: Exception) { Toast.makeText(context, "MODEL ERROR: ${e.message}", Toast.LENGTH_LONG).show(); null }
+    }
+
+    val faceDetector = remember {
+        val options = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL) // PENTING BUAT KEDIP
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .build()
+        FaceDetection.getClient(options)
+    }
+
+    val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
+    val executor = remember { Executors.newSingleThreadExecutor() }
+
+    val hasCameraPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
+    if (!hasCameraPermission) {
+        LaunchedEffect(Unit) { launcher.launch(Manifest.permission.CAMERA) }
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Butuh Izin Kamera") }
+        return
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(modifier = Modifier.fillMaxSize(), factory = { ctx ->
+            val previewView = PreviewView(ctx)
+            cameraProviderFuture.addListener({
+                val cameraProvider = cameraProviderFuture.get()
+                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                val imageAnalysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+
+                imageAnalysis.setAnalyzer(executor) { imageProxy ->
+                    if (isProcessing) { imageProxy.close(); return@setAnalyzer }
+
+                    val mediaImage = imageProxy.image
+                    if (mediaImage != null) {
+                        val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+
+                        faceDetector.process(inputImage).addOnSuccessListener { faces ->
+                            if (faces.isNotEmpty()) {
+                                val face = faces.first()
+                                // Data Wajah
+                                val leftEye = face.leftEyeOpenProbability ?: 1.0f
+                                val rightEye = face.rightEyeOpenProbability ?: 1.0f
+                                val smileProb = face.smilingProbability ?: 0.0f
+                                val headYaw = face.headEulerAngleY
+
+                                if (leftEye < 0.15f && rightEye < 0.15f) isEyeClosed = true
+
+                                var shouldCapture = false
+
+                                if (isRegistration) {
+                                    // Logic Register 4 Tahap
+                                    when(registerStep) {
+                                        0 -> {
+                                            instructionText = "1. Tatap Depan & Kedip"
+                                            if (isEyeClosed && leftEye > 0.8f && rightEye > 0.8f) { shouldCapture = true; isEyeClosed = false }
+                                        }
+                                        1 -> {
+                                            instructionText = "2. Senyum Lebar :)"
+                                            if (smileProb > 0.7f) shouldCapture = true
+                                        }
+                                        2 -> {
+                                            instructionText = "3. Tengok Kiri Sedikit"
+                                            if (headYaw > 20f) shouldCapture = true
+                                        }
+                                        3 -> {
+                                            instructionText = "4. Tengok Kanan Sedikit"
+                                            if (headYaw < -20f) shouldCapture = true
+                                        }
+                                    }
+                                } else {
+                                    // Logic Absen (Cukup Kedip)
+                                    if (isEyeClosed && leftEye > 0.8f && rightEye > 0.8f) { shouldCapture = true; isEyeClosed = false }
+                                }
+
+                                if (shouldCapture && faceNetModel != null) {
+                                    isProcessing = true
+                                    // AMBIL GAMBAR DARI PREVIEW VIEW (Lebih aman format warnanya)
+                                    val bitmap = previewView.bitmap
+                                    if (bitmap != null) {
+                                        try {
+                                            val embedding = faceNetModel.getFaceEmbedding(bitmap, face.boundingBox).toList()
+                                            viewModel.setFaceData(embedding, bitmap)
+
+                                            scope.launch {
+                                                if (isRegistration) {
+                                                    registerFaceToApi(context, embedding) { success, msg ->
+                                                        if (success) {
+                                                            registerStep++
+                                                            if (registerStep > 3) {
+                                                                Handler(Looper.getMainLooper()).post {
+                                                                    Toast.makeText(context, "Selesai!", Toast.LENGTH_LONG).show()
+                                                                    navController.popBackStack()
+                                                                }
+                                                            } else {
+                                                                isProcessing = false
+                                                                Handler(Looper.getMainLooper()).post { Toast.makeText(context, "Lanjut...", Toast.LENGTH_SHORT).show() }
+                                                            }
+                                                        } else {
+                                                            isProcessing = false
+                                                            Handler(Looper.getMainLooper()).post { Toast.makeText(context, "Gagal: $msg", Toast.LENGTH_SHORT).show() }
+                                                        }
+                                                    }
+                                                } else {
+                                                    Handler(Looper.getMainLooper()).post { navController.navigate(Screen.FaceConfirmation.route) }
+                                                }
+                                            }
+                                        } catch (e: Exception) {
+                                            isProcessing = false
+                                            Handler(Looper.getMainLooper()).post { Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show() }
+                                        }
+                                    }
+                                }
+                            }
+                        }.addOnCompleteListener { imageProxy.close() }
+                    } else imageProxy.close()
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-            }
-            if (history.isEmpty()) {
-                item { Box(modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) { Text(text = "Memuat riwayat...", color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)) } }
-            } else {
-                items(history) { record -> HistoryItem(record = record); Spacer(modifier = Modifier.height(12.dp)) }
+                try { cameraProvider.unbindAll(); cameraProvider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_FRONT_CAMERA, preview, imageAnalysis) } catch (e: Exception) { Log.e("Cam", "Error", e) }
+            }, ContextCompat.getMainExecutor(ctx))
+            previewView
+        })
+
+        // OVERLAY
+        Box(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier
+                .size(300.dp, 400.dp)
+                .align(Alignment.Center)
+                .border(4.dp, if(isProcessing) Color.Green else Color.White.copy(0.7f), CircleShape) // CircleShape di container persegi panjang = Oval
+            )
+
+            IconButton(onClick = { navController.popBackStack() }, modifier = Modifier.align(Alignment.TopStart).padding(16.dp).background(Color.Black.copy(0.5f), CircleShape)) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Color.White) }
+
+            Card(modifier = Modifier.align(Alignment.BottomCenter).padding(32.dp).fillMaxWidth(), colors = CardDefaults.cardColors(MaterialTheme.colorScheme.surface.copy(0.9f))) {
+                Column(modifier = Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(instructionText, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
+                    Text("Pastikan wajah pas di dalam oval", style = MaterialTheme.typography.bodyMedium)
+                    if(isProcessing) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top=8.dp))
+                }
             }
         }
     }
 }
 
 @Composable
-fun ClockSection(
-    navController: NavHostController,
-    attendanceStatus: String,
-    isClockedIn: Boolean,
-    isClockedOut: Boolean,
-    isLembur: Boolean = false
-) {
+fun FaceConfirmationScreen(navController: NavHostController, viewModel: MainViewModel) {
+    val context = LocalContext.current
+    val faceBitmap = viewModel.tempFaceBitmap
+    val embedding = viewModel.tempFaceEmbedding
+
+    var locationText by remember { mutableStateOf("Mengambil Lokasi...") }
+    var currentLocation by remember { mutableStateOf<Location?>(null) }
+    var isSubmitting by remember { mutableStateOf(false) }
+    var resultMessage by remember { mutableStateOf<String?>(null) }
+
+    val fusedLocationClient = remember { LocationServices.getFusedLocationProviderClient(context) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        if (ActivityCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, CancellationTokenSource().token)
+                .addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        currentLocation = loc
+                        locationText = "Lokasi Terkunci: ${loc.latitude}, ${loc.longitude}"
+                    } else {
+                        locationText = "Gagal mendapatkan lokasi GPS"
+                    }
+                }
+        } else {
+            locationText = "Izin Lokasi Belum Diberikan"
+        }
+    }
+
+    Scaffold { padding ->
+        Column(
+            modifier = Modifier.fillMaxSize().padding(padding).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text("Konfirmasi Wajah", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Spacer(modifier = Modifier.height(24.dp))
+
+            if (faceBitmap != null) {
+                Image(
+                    bitmap = faceBitmap.asImageBitmap(),
+                    contentDescription = "Captured Face",
+                    modifier = Modifier.size(200.dp).clip(RoundedCornerShape(16.dp)).border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)),
+                    contentScale = ContentScale.Crop
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(locationText, style = MaterialTheme.typography.bodyMedium, color = if(currentLocation!=null) Color(0xFF2ECC71) else MaterialTheme.colorScheme.error)
+
+            if (resultMessage != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(resultMessage!!, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
+            }
+
+            Spacer(modifier = Modifier.height(32.dp))
+
+            if (isSubmitting) {
+                CircularProgressIndicator()
+            } else {
+                Button(
+                    onClick = {
+                        if (currentLocation != null && embedding != null) {
+                            isSubmitting = true
+                            scope.launch {
+                                sendFaceDataToApi(context, embedding, currentLocation!!.latitude, currentLocation!!.longitude) { success, msg ->
+                                    isSubmitting = false
+                                    resultMessage = msg
+                                    if (success) {
+                                        Toast.makeText(context, "Absen Berhasil!", Toast.LENGTH_LONG).show()
+                                        Handler(Looper.getMainLooper()).postDelayed({
+                                            navController.popBackStack(Screen.Home.route, false)
+                                        }, 2000)
+                                    }
+                                }
+                            }
+                        } else {
+                            Toast.makeText(context, "Data belum lengkap (Tunggu Lokasi/Wajah)", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    enabled = resultMessage == null && currentLocation != null && embedding != null
+                ) {
+                    Text("KIRIM ABSENSI", fontWeight = FontWeight.Bold)
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+                TextButton(onClick = { navController.popBackStack() }) {
+                    Text("Ambil Ulang Foto")
+                }
+            }
+        }
+    }
+}
+
+// ==========================================
+// 4. API HELPERS
+// ==========================================
+
+suspend fun sendFaceDataToApi(context: Context, embedding: List<Float>, lat: Double, long: Double, onResult: (Boolean, String) -> Unit) {
+    val prefs = context.getSharedPreferences("SITEKAD_PREFS", Context.MODE_PRIVATE)
+    val token = "Bearer " + prefs.getString("jwt_token", "")
+    val androidId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+    val request = ScanAbsensiRequest(metode = "FACE", latitude = lat, longitude = long, androidId = androidId, faceEmbedding = embedding)
+
+    try {
+        val response = RetrofitClient.instance.scanAbsensi(token, request)
+        if (response.isSuccessful) onResult(true, "Absen Berhasil: ${response.body()?.message ?: "OK"}")
+        else onResult(false, "Gagal: ${response.errorBody()?.string() ?: "Unknown error"}")
+    } catch (e: Exception) { onResult(false, "Error: ${e.message}") }
+}
+
+suspend fun registerFaceToApi(context: Context, embedding: List<Float>, onResult: (Boolean, String) -> Unit) {
+    val prefs = context.getSharedPreferences("SITEKAD_PREFS", Context.MODE_PRIVATE)
+    val token = "Bearer " + prefs.getString("jwt_token", "")
+    val request = RegisterFaceRequest(embedding = embedding)
+
+    try {
+        val response = RetrofitClient.instance.registerFace(token, request)
+        if (response.isSuccessful) onResult(true, "Data Wajah Disimpan!")
+        else onResult(false, "Gagal Register: ${response.errorBody()?.string()}")
+    } catch (e: Exception) { onResult(false, "Error: ${e.message}") }
+}
+
+// ==========================================
+// 5. STANDARD UI COMPONENTS
+// ==========================================
+
+@Composable
+fun MainScreenBackground(content: @Composable () -> Unit) {
+    val backgroundBrush = Brush.verticalGradient(listOf(MaterialTheme.colorScheme.primary.copy(0.1f), MaterialTheme.colorScheme.background, MaterialTheme.colorScheme.background))
+    Box(modifier = Modifier.fillMaxSize().background(backgroundBrush)) { content() }
+}
+
+@Composable
+fun HomeScreenContent(userProfile: UserProfile?, navController: NavHostController, attendanceStatus: String, isClockedIn: Boolean, isClockedOut: Boolean, history: MutableList<AttendanceRecord>, onLogoutClick: () -> Unit) {
+    MainScreenBackground {
+        LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(24.dp)) {
+            item { UserHeader(userProfile, onLogoutClick); Spacer(modifier = Modifier.height(24.dp)) }
+            item { ClockSection(navController, attendanceStatus, isClockedIn, isClockedOut, false); Spacer(modifier = Modifier.height(24.dp)) }
+            item { CutiCard(onClick = { navController.navigate(Screen.PengajuanCuti.route) }); Spacer(modifier = Modifier.height(24.dp)) }
+            item { Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Filled.History, null, tint = MaterialTheme.colorScheme.primary); Spacer(modifier = Modifier.width(12.dp)); Text("Riwayat Kehadiran", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }; Spacer(modifier = Modifier.height(8.dp)) }
+            if (history.isEmpty()) item { Text("Memuat riwayat...", color = MaterialTheme.colorScheme.onSurface.copy(0.7f)) } else items(history) { record -> HistoryItem(record); Spacer(modifier = Modifier.height(12.dp)) }
+        }
+    }
+}
+
+@Composable
+fun CutiCard(onClick: () -> Unit) {
+    Card(onClick = onClick, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), elevation = CardDefaults.cardElevation(4.dp), colors = CardDefaults.cardColors(MaterialTheme.colorScheme.surface)) {
+        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.EventAvailable, null, modifier = Modifier.size(40.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape).padding(8.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+            Spacer(modifier = Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) { Text("Pengajuan Cuti", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold); Text("Ajukan cuti dengan surat", style = MaterialTheme.typography.bodySmall) }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
+        }
+    }
+}
+
+@Composable
+fun ClockSection(navController: NavHostController, attendanceStatus: String, isClockedIn: Boolean, isClockedOut: Boolean, isLembur: Boolean = false) {
     val context = LocalContext.current
     var currentTime by remember { mutableStateOf("--:--:--") }
     var currentDate by remember { mutableStateOf("") }
@@ -674,19 +955,6 @@ fun HistoryItem(record: AttendanceRecord) {
 }
 
 @Composable
-fun CutiCard(onClick: () -> Unit) {
-    Card(onClick = onClick, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), elevation = CardDefaults.cardElevation(4.dp), colors = CardDefaults.cardColors(MaterialTheme.colorScheme.surface)) {
-        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Filled.EventAvailable, null, modifier = Modifier.size(40.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape).padding(8.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
-            Spacer(modifier = Modifier.width(16.dp))
-            Column(modifier = Modifier.weight(1f)) { Text("Pengajuan Cuti", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold); Text("Ajukan cuti dengan surat", style = MaterialTheme.typography.bodySmall) }
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
-        }
-    }
-}
-
-// --- WARNA CUSTOM (RENAME BIAR GAK BENTROK) ---
-@Composable
 fun cutiInputColors() = OutlinedTextFieldDefaults.colors(
     focusedBorderColor = MaterialTheme.colorScheme.primary,
     unfocusedBorderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f),
@@ -743,7 +1011,7 @@ fun PengajuanCutiScreen(navController: NavHostController) {
                     coroutineScope.launch {
                         try {
                             val token = "Bearer ${context.getSharedPreferences("SITEKAD_PREFS", Context.MODE_PRIVATE).getString("jwt_token", "")}"
-                            val api = RetrofitClient.instance // FIX: Gunakan RetrofitClient.instance
+                            val api = RetrofitClient.instance
                             val partAlasan = alasan.toRequestBody("text/plain".toMediaTypeOrNull())
                             val partMulai = tanggalMulai.toRequestBody("text/plain".toMediaTypeOrNull())
                             val partSelesai = tanggalSelesai.toRequestBody("text/plain".toMediaTypeOrNull())
@@ -758,306 +1026,4 @@ fun PengajuanCutiScreen(navController: NavHostController) {
             }
         }
     }
-}
-
-// ==========================================
-// 4. FACE CAMERA LOGIC (ABSEN & REGISTER)
-// ==========================================
-
-@androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
-@SuppressLint("HardwareIds", "MissingPermission")
-@Composable
-fun FaceAbsenScreen(navController: NavHostController, viewModel: MainViewModel, isRegistration: Boolean) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
-
-    var registerStep by remember { mutableStateOf(0) }
-    var instructionText by remember { mutableStateOf(if(isRegistration) "Tatap Kamera & Kedipkan Mata" else "Kedip untuk Absen") }
-
-    var isEyeClosed by remember { mutableStateOf(false) }
-    var isProcessing by remember { mutableStateOf(false) }
-
-    // Load Model (Bisa error kalau file tflite rusak)
-    val faceNetModel = remember {
-        try {
-            FaceNetModel(context)
-        } catch (e: Exception) {
-            Toast.makeText(context, "MODEL ERROR: ${e.message}", Toast.LENGTH_LONG).show()
-            null
-        }
-    }
-
-    val faceDetector = remember {
-        val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
-            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
-            .build()
-        FaceDetection.getClient(options)
-    }
-
-    val cameraProviderFuture = remember { ProcessCameraProvider.getInstance(context) }
-    val executor = remember { Executors.newSingleThreadExecutor() }
-
-    val hasCameraPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-
-    if (!hasCameraPermission) {
-        LaunchedEffect(Unit) { launcher.launch(Manifest.permission.CAMERA) }
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Izin kamera diperlukan.") }
-        return
-    }
-
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(modifier = Modifier.fillMaxSize(), factory = { ctx ->
-            val previewView = PreviewView(ctx)
-            cameraProviderFuture.addListener({
-                val cameraProvider = cameraProviderFuture.get()
-                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                val imageAnalysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
-
-                imageAnalysis.setAnalyzer(executor) { imageProxy ->
-                    if (isProcessing) { imageProxy.close(); return@setAnalyzer }
-
-                    val mediaImage = imageProxy.image
-                    if (mediaImage != null) {
-                        val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-
-                        faceDetector.process(inputImage).addOnSuccessListener { faces ->
-                            if (faces.isNotEmpty()) {
-                                val face = faces.first()
-
-                                val leftEye = face.leftEyeOpenProbability ?: 1.0f
-                                val rightEye = face.rightEyeOpenProbability ?: 1.0f
-                                val smileProb = face.smilingProbability ?: 0.0f
-                                val headYaw = face.headEulerAngleY
-
-                                if (leftEye < 0.15f && rightEye < 0.15f) isEyeClosed = true
-
-                                var shouldCapture = false
-
-                                if (isRegistration) {
-                                    when(registerStep) {
-                                        0 -> {
-                                            instructionText = "Langkah 1/4: Tatap Depan & Kedip"
-                                            if (isEyeClosed && leftEye > 0.8f && rightEye > 0.8f) { shouldCapture = true; isEyeClosed = false }
-                                        }
-                                        1 -> {
-                                            instructionText = "Langkah 2/4: Senyum Lebar :)"
-                                            if (smileProb > 0.7f) shouldCapture = true
-                                        }
-                                        2 -> {
-                                            instructionText = "Langkah 3/4: Tengok Kiri Sedikit"
-                                            if (headYaw > 20f) shouldCapture = true
-                                        }
-                                        3 -> {
-                                            instructionText = "Langkah 4/4: Tengok Kanan Sedikit"
-                                            if (headYaw < -20f) shouldCapture = true
-                                        }
-                                    }
-                                } else {
-                                    if (isEyeClosed && leftEye > 0.8f && rightEye > 0.8f) { shouldCapture = true; isEyeClosed = false }
-                                }
-
-                                if (shouldCapture && faceNetModel != null) {
-                                    isProcessing = true
-                                    val bitmap = previewView.bitmap
-                                    if (bitmap != null) {
-                                        // --- COBA JALANKAN MODEL DAN TANGKAP ERROR ---
-                                        try {
-                                            val embedding = faceNetModel.getFaceEmbedding(bitmap, face.boundingBox).toList()
-
-                                            // Cek apakah hasilnya 0 semua (Tanda error logika)
-                                            val isZero = embedding.all { it == 0f }
-                                            if (isZero) {
-                                                throw Exception("Output Model 0 Semua! Model tidak kompatibel.")
-                                            }
-
-                                            viewModel.setFaceData(embedding, bitmap)
-
-                                            scope.launch {
-                                                if (isRegistration) {
-                                                    registerFaceToApi(context, embedding) { success, msg ->
-                                                        if (success) {
-                                                            registerStep++
-                                                            if (registerStep > 3) {
-                                                                Handler(Looper.getMainLooper()).post {
-                                                                    Toast.makeText(context, "Registrasi Selesai!", Toast.LENGTH_LONG).show()
-                                                                    navController.popBackStack()
-                                                                }
-                                                            } else {
-                                                                isProcessing = false
-                                                                Handler(Looper.getMainLooper()).post { Toast.makeText(context, "Lanjut...", Toast.LENGTH_SHORT).show() }
-                                                            }
-                                                        } else {
-                                                            isProcessing = false
-                                                            Handler(Looper.getMainLooper()).post { Toast.makeText(context, "Gagal API: $msg", Toast.LENGTH_SHORT).show() }
-                                                        }
-                                                    }
-                                                } else {
-                                                    Handler(Looper.getMainLooper()).post { navController.navigate(Screen.FaceConfirmation.route) }
-                                                }
-                                            }
-                                        } catch (e: Exception) {
-                                            isProcessing = false
-                                            // INI YANG PENTING: TAMPILKAN ERROR KE LAYAR
-                                            val errMsg = "AI Error: ${e.message}"
-                                            Log.e("FaceAbsen", errMsg)
-                                            Handler(Looper.getMainLooper()).post {
-                                                Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }.addOnCompleteListener { imageProxy.close() }
-                    } else imageProxy.close()
-                }
-                try { cameraProvider.unbindAll(); cameraProvider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_FRONT_CAMERA, preview, imageAnalysis) } catch (e: Exception) { Log.e("Cam", "Error", e) }
-            }, ContextCompat.getMainExecutor(ctx))
-            previewView
-        })
-
-        Box(modifier = Modifier.fillMaxSize()) {
-            Box(modifier = Modifier
-                .size(320.dp, 400.dp)
-                .align(Alignment.Center)
-                .border(4.dp, if(isProcessing) Color.Green else Color.White.copy(0.7f), CircleShape) // FIX: Pakai CircleShape untuk Oval
-            )
-
-            IconButton(onClick = { navController.popBackStack() }, modifier = Modifier.align(Alignment.TopStart).padding(16.dp).background(Color.Black.copy(0.5f), CircleShape)) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Color.White) }
-
-            Card(modifier = Modifier.align(Alignment.BottomCenter).padding(32.dp).fillMaxWidth(), colors = CardDefaults.cardColors(MaterialTheme.colorScheme.surface.copy(0.9f))) {
-                Column(modifier = Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(instructionText, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
-                    Text("Pastikan wajah pas di dalam oval", style = MaterialTheme.typography.bodyMedium)
-                    if(isProcessing) LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top=8.dp))
-                }
-            }
-        }
-    }
-}
-@Composable
-fun FaceConfirmationScreen(navController: NavHostController, viewModel: MainViewModel) {
-    val context = LocalContext.current
-    val faceBitmap = viewModel.tempFaceBitmap
-    val embedding = viewModel.tempFaceEmbedding
-
-    var locationText by remember { mutableStateOf("Mengambil Lokasi...") }
-    var currentLocation by remember { mutableStateOf<Location?>(null) }
-    var isSubmitting by remember { mutableStateOf(false) }
-    var resultMessage by remember { mutableStateOf<String?>(null) }
-
-    val fusedLocationClient = remember { LocationServices.getFusedLocationProviderClient(context) }
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(Unit) {
-        if (ActivityCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-            fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, CancellationTokenSource().token)
-                .addOnSuccessListener { loc ->
-                    if (loc != null) {
-                        currentLocation = loc
-                        locationText = "Lokasi Terkunci: ${loc.latitude}, ${loc.longitude}"
-                    } else {
-                        locationText = "Gagal mendapatkan lokasi GPS"
-                    }
-                }
-        } else {
-            locationText = "Izin Lokasi Belum Diberikan"
-        }
-    }
-
-    Scaffold { padding ->
-        Column(
-            modifier = Modifier.fillMaxSize().padding(padding).padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Text("Konfirmasi Wajah", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Spacer(modifier = Modifier.height(24.dp))
-
-            if (faceBitmap != null) {
-                Image(
-                    bitmap = faceBitmap.asImageBitmap(),
-                    contentDescription = "Captured Face",
-                    modifier = Modifier.size(200.dp).clip(RoundedCornerShape(16.dp)).border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(16.dp)),
-                    contentScale = ContentScale.Crop
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(locationText, style = MaterialTheme.typography.bodyMedium, color = if(currentLocation!=null) Color(0xFF2ECC71) else MaterialTheme.colorScheme.error)
-
-            if (resultMessage != null) {
-                Spacer(modifier = Modifier.height(16.dp))
-                Text(resultMessage!!, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
-            }
-
-            Spacer(modifier = Modifier.height(32.dp))
-
-            if (isSubmitting) {
-                CircularProgressIndicator()
-            } else {
-                Button(
-                    onClick = {
-                        if (currentLocation != null && embedding != null) {
-                            isSubmitting = true
-                            scope.launch {
-                                sendFaceDataToApi(context, embedding, currentLocation!!.latitude, currentLocation!!.longitude) { success, msg ->
-                                    isSubmitting = false
-                                    resultMessage = msg
-                                    if (success) {
-                                        Toast.makeText(context, "Absen Berhasil!", Toast.LENGTH_LONG).show()
-                                        Handler(Looper.getMainLooper()).postDelayed({
-                                            navController.popBackStack(Screen.Home.route, false)
-                                        }, 2000)
-                                    }
-                                }
-                            }
-                        } else {
-                            Toast.makeText(context, "Data belum lengkap (Tunggu Lokasi/Wajah)", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().height(50.dp),
-                    enabled = resultMessage == null && currentLocation != null && embedding != null
-                ) {
-                    Text("KIRIM ABSENSI", fontWeight = FontWeight.Bold)
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-                TextButton(onClick = { navController.popBackStack() }) {
-                    Text("Ambil Ulang Foto")
-                }
-            }
-        }
-    }
-}
-
-// --- API HELPERS ---
-
-suspend fun sendFaceDataToApi(context: Context, embedding: List<Float>, lat: Double, long: Double, onResult: (Boolean, String) -> Unit) {
-    val prefs = context.getSharedPreferences("SITEKAD_PREFS", Context.MODE_PRIVATE)
-    val token = "Bearer " + prefs.getString("jwt_token", "")
-    val androidId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-    val request = ScanAbsensiRequest(metode = "FACE", latitude = lat, longitude = long, androidId = androidId, faceEmbedding = embedding)
-
-    try {
-        val response = RetrofitClient.instance.scanAbsensi(token, request)
-        if (response.isSuccessful) onResult(true, "Absen Berhasil: ${response.body()?.message ?: "OK"}")
-        else onResult(false, "Gagal: ${response.errorBody()?.string() ?: "Unknown error"}")
-    } catch (e: Exception) { onResult(false, "Error: ${e.message}") }
-}
-
-suspend fun registerFaceToApi(context: Context, embedding: List<Float>, onResult: (Boolean, String) -> Unit) {
-    val prefs = context.getSharedPreferences("SITEKAD_PREFS", Context.MODE_PRIVATE)
-    val token = "Bearer " + prefs.getString("jwt_token", "")
-    val request = RegisterFaceRequest(embedding = embedding)
-
-    try {
-        val response = RetrofitClient.instance.registerFace(token, request)
-        if (response.isSuccessful) onResult(true, "Data Wajah Disimpan!")
-        else onResult(false, "Gagal Register: ${response.errorBody()?.string()}")
-    } catch (e: Exception) { onResult(false, "Error: ${e.message}") }
 }

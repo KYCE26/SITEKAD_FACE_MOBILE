@@ -2,98 +2,107 @@ package com.example.newtes.ml
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.Rect
 import android.util.Log
-import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.support.common.FileUtil
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
 
-class FaceNetModel(context: Context) {
+class FaceNetModel(context: Context) : AutoCloseable {
 
     private val interpreter: Interpreter
     private val embeddingDim = 192
+    private val inputSize = 112
 
-    // Info Input
-    private val inputImageWidth: Int
-    private val inputImageHeight: Int
-    private val isInputDouble: Boolean
-    private val isInputQuantized: Boolean
+    // Model lu punya Batch Size = 2 (float32[2, 112, 112, 3])
+    // Jadi kita harus siapin wadah buat 2 gambar sekaligus.
+    private val BATCH_SIZE = 2
 
-    // Info Output
-    private val isOutputDouble: Boolean
+    private val inputBuffer: ByteBuffer
+    private val outputBuffer: ByteBuffer
 
     init {
         val modelBuffer = FileUtil.loadMappedFile(context, "mobile_face_net.tflite")
         val options = Interpreter.Options()
         interpreter = Interpreter(modelBuffer, options)
 
-        // 1. INSPEKSI INPUT
-        val inputTensor = interpreter.getInputTensor(0)
-        val inputShape = inputTensor.shape()
+        // 1. INPUT BUFFER (FLOAT32 x 2 GAMBAR)
+        // Ukuran: 2 * 112 * 112 * 3 * 4 bytes = 301.056 Bytes
+        inputBuffer = ByteBuffer.allocateDirect(BATCH_SIZE * inputSize * inputSize * 3 * 4)
+        inputBuffer.order(ByteOrder.nativeOrder())
 
-        inputImageHeight = inputShape[1]
-        inputImageWidth = inputShape[2]
-        val inputDataType = inputTensor.dataType()
+        // 2. OUTPUT BUFFER (FLOAT32 x 2 HASIL)
+        // Ukuran: 2 * 192 * 4 bytes
+        outputBuffer = ByteBuffer.allocateDirect(BATCH_SIZE * embeddingDim * 4)
+        outputBuffer.order(ByteOrder.nativeOrder())
 
-        val expectedSizeFloat = 1 * inputImageWidth * inputImageHeight * 3 * 4
-        val actualInputSize = inputTensor.numBytes()
-
-        isInputDouble = (actualInputSize == expectedSizeFloat * 2)
-        isInputQuantized = (inputDataType == DataType.UINT8)
-
-        // 2. INSPEKSI OUTPUT
-        val outputTensor = interpreter.getOutputTensor(0)
-        val expectedOutputSizeFloat = 1 * embeddingDim * 4
-        val actualOutputSize = outputTensor.numBytes()
-
-        isOutputDouble = (actualOutputSize == expectedOutputSizeFloat * 2)
-
-        Log.d("FaceNetModel", "Model Loaded. Input Double: $isInputDouble, Output Double: $isOutputDouble")
+        Log.d("FaceNetModel", "Init Batch 2. Input: 301056 bytes. Output: ${outputBuffer.capacity()}")
     }
 
     fun getFaceEmbedding(image: Bitmap, crop: Rect): FloatArray {
-        // 1. Crop & Resize
+        // 1. Crop & Scale
         val croppedBitmap = cropRectFromBitmap(image, crop)
-        val scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, inputImageWidth, inputImageHeight, true)
+        val scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, inputSize, inputSize, true)
 
-        // 2. Convert to Buffer (Pake Rumus Standar -1 s/d 1)
-        val inputBuffer = convertBitmapToByteBuffer(scaledBitmap)
+        // 2. ISI BUFFER DENGAN 2 GAMBAR KEMBAR (DUPLIKASI)
+        fillBufferWithDuplicateFace(scaledBitmap)
 
-        // 3. Output Buffer
-        val outputBytesSize = if (isOutputDouble) embeddingDim * 8 else embeddingDim * 4
-        val outputBuffer = ByteBuffer.allocateDirect(outputBytesSize)
-        outputBuffer.order(ByteOrder.nativeOrder())
-
-        // 4. Run Model
+        // 3. JALANKAN MODEL
+        outputBuffer.rewind()
         interpreter.run(inputBuffer, outputBuffer)
 
-        // 5. Baca Output & Cegah Infinity/NaN
+        // 4. AMBIL HASIL (Cuma ambil wajah pertama aja, index 0)
         val embeddings = FloatArray(embeddingDim)
         outputBuffer.rewind()
-
         for (i in 0 until embeddingDim) {
-            val value = if (isOutputDouble) outputBuffer.double.toFloat() else outputBuffer.float
-
-            if (value.isNaN() || value.isInfinite()) {
-                embeddings[i] = 0.0f
-            } else {
-                embeddings[i] = value
-            }
+            embeddings[i] = outputBuffer.float
         }
 
-        // 6. L2 Normalize (Wajib untuk Cosine Similarity)
+        // (Wajah kedua diabaikan/dibuang karena isinya sama aja)
+
         return l2Normalize(embeddings)
+    }
+
+    // Fungsi ini mengisi Buffer dengan wajah yang sama sebanyak 2 KALI
+    // Supaya kuota Batch Size 2 terpenuhi.
+    private fun fillBufferWithDuplicateFace(bitmap: Bitmap) {
+        inputBuffer.rewind()
+
+        val intValues = IntArray(inputSize * inputSize)
+        bitmap.getPixels(intValues, 0, inputSize, 0, 0, inputSize, inputSize)
+
+        // Kita lakukan 2 kali loop untuk mengisi Slot 1 dan Slot 2
+        for (batch in 0 until BATCH_SIZE) {
+            var pixel = 0
+            for (i in 0 until inputSize) {
+                for (j in 0 until inputSize) {
+                    val value = intValues[pixel++]
+
+                    // Extract RGB
+                    val r = (value shr 16 and 0xFF)
+                    val g = (value shr 8 and 0xFF)
+                    val b = (value and 0xFF)
+
+                    // Normalize (Standar MobileFaceNet: -1 s/d 1)
+                    val rFloat = (r - 127.5f) / 127.5f
+                    val gFloat = (g - 127.5f) / 127.5f
+                    val bFloat = (b - 127.5f) / 127.5f
+
+                    // Masukin ke Buffer sebagai Float
+                    inputBuffer.putFloat(rFloat)
+                    inputBuffer.putFloat(gFloat)
+                    inputBuffer.putFloat(bFloat)
+                }
+            }
+        }
     }
 
     private fun l2Normalize(embeddings: FloatArray): FloatArray {
         var sum = 0.0f
         for (f in embeddings) { sum += f * f }
         val magnitude = sqrt(sum)
-
         if (magnitude > 0) {
             for (i in embeddings.indices) {
                 embeddings[i] /= magnitude
@@ -102,56 +111,12 @@ class FaceNetModel(context: Context) {
         return embeddings
     }
 
-    private fun convertBitmapToByteBuffer(bitmap: Bitmap): ByteBuffer {
-        val bytesPerChannel = if (isInputDouble) 8 else if (isInputQuantized) 1 else 4
-        val bufferSize = 1 * inputImageWidth * inputImageHeight * 3 * bytesPerChannel
-
-        val byteBuffer = ByteBuffer.allocateDirect(bufferSize)
-        byteBuffer.order(ByteOrder.nativeOrder())
-
-        val intValues = IntArray(inputImageWidth * inputImageHeight)
-        bitmap.getPixels(intValues, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-
-        var pixel = 0
-        for (i in 0 until inputImageHeight) {
-            for (j in 0 until inputImageWidth) {
-                val input = intValues[pixel++]
-
-                val r = Color.red(input)
-                val g = Color.green(input)
-                val b = Color.blue(input)
-
-                if (isInputDouble) {
-                    // --- FLOAT64 (DOUBLE) ---
-                    // Rumus Standar: (x - 127.5) / 127.5 -> Range [-1, 1]
-                    byteBuffer.putDouble((r - 127.5) / 127.5)
-                    byteBuffer.putDouble((g - 127.5) / 127.5)
-                    byteBuffer.putDouble((b - 127.5) / 127.5)
-                } else if (isInputQuantized) {
-                    // --- UINT8 ---
-                    // Tidak perlu normalisasi, langsung byte
-                    byteBuffer.put(r.toByte())
-                    byteBuffer.put(g.toByte())
-                    byteBuffer.put(b.toByte())
-                } else {
-                    // --- FLOAT32 (BIASA) ---
-                    // Rumus Standar: (x - 127.5) / 127.5 -> Range [-1, 1]
-                    byteBuffer.putFloat((r - 127.5f) / 127.5f)
-                    byteBuffer.putFloat((g - 127.5f) / 127.5f)
-                    byteBuffer.putFloat((b - 127.5f) / 127.5f)
-                }
-            }
-        }
-        return byteBuffer
-    }
-
     private fun cropRectFromBitmap(source: Bitmap, rect: Rect): Bitmap {
         var width = rect.width()
         var height = rect.height()
         var left = rect.left
         var top = rect.top
 
-        // Safety check crop
         if (left < 0) left = 0
         if (top < 0) top = 0
         if (left + width > source.width) width = source.width - left
@@ -160,5 +125,9 @@ class FaceNetModel(context: Context) {
         if (width <= 0 || height <= 0) return source
 
         return Bitmap.createBitmap(source, left, top, width, height)
+    }
+
+    override fun close() {
+        interpreter.close()
     }
 }
